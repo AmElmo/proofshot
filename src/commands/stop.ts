@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { execSync } from 'child_process';
 import chalk from 'chalk';
 import { loadConfig } from '../utils/config.js';
 import { setAgentBrowserDefaults } from '../utils/exec.js';
@@ -8,7 +7,9 @@ import { closeBrowser, getConsoleErrors, getConsoleOutput, getConsoleOutputJson 
 import { stopRecording } from '../browser/capture.js';
 import { loadSession, clearSession } from '../session/state.js';
 import { writeViewer, type TimestampedLogEntry } from '../artifacts/viewer.js';
+import { generateStoryboardArtifact } from '../artifacts/storyboard.js';
 import { extractServerErrors } from '../utils/error-patterns.js';
+import { findExecutablePath, runCommand } from '../utils/process.js';
 import { loadSessionLog } from './exec.js';
 import { estimateTokenUsage, formatTokenUsage, type TokenUsage } from '../utils/token-usage.js';
 
@@ -51,6 +52,7 @@ function parseTimestampedServerLog(
 
 interface StopOptions {
   noClose?: boolean;
+  storyboard?: boolean;
 }
 
 export async function stopCommand(options: StopOptions): Promise<void> {
@@ -208,6 +210,20 @@ export async function stopCommand(options: StopOptions): Promise<void> {
     tokenUsage,
   });
 
+  let storyboardImagePath: string | null = null;
+  let storyboardJsonPath: string | null = null;
+  if (options.storyboard) {
+    try {
+      const storyboardResult = generateStoryboardArtifact({
+        inputDir: sessionDir,
+      });
+      storyboardImagePath = storyboardResult.imagePath ?? null;
+      storyboardJsonPath = storyboardResult.jsonPath ?? null;
+    } catch (error: any) {
+      console.log(chalk.dim(`Storyboard failed: ${error?.message || String(error)}`));
+    }
+  }
+
   // Step 8: Clear session state
   clearSession(outputDir);
 
@@ -225,6 +241,10 @@ export async function stopCommand(options: StopOptions): Promise<void> {
     console.log(`🎬 Viewer:        ${chalk.dim(viewerPath)}`);
   } else {
     console.log(chalk.dim('Tip: Use "proofshot exec" instead of "agent-browser" to get an interactive timeline viewer.'));
+  }
+  if (storyboardImagePath && storyboardJsonPath) {
+    console.log(`🖼️  Storyboard:    ${chalk.dim(storyboardImagePath)}`);
+    console.log(`🧩 Scenes:        ${chalk.dim(storyboardJsonPath)}`);
   }
   console.log('');
   console.log(
@@ -406,9 +426,8 @@ function trimVideo(
   if (trimEndSec - trimStartSec < 5) return 0;
 
   // Check if ffmpeg is available
-  try {
-    execSync('ffmpeg -version', { stdio: 'pipe' });
-  } catch {
+  const ffmpeg = findExecutablePath('ffmpeg');
+  if (!ffmpeg) {
     console.log(chalk.dim('Tip: Install ffmpeg to auto-trim dead time from videos.'));
     return 0;
   }
@@ -423,16 +442,42 @@ function trimVideo(
     // Rename original to -raw
     fs.renameSync(videoPath, rawPath);
 
-    execSync(
-      `ffmpeg -i "${rawPath}" -ss ${trimStartSec.toFixed(2)} -to ${trimEndSec.toFixed(2)} -c copy "${videoPath}"`,
-      { stdio: 'pipe', timeout: 60000 },
-    );
+    if (
+      tryTrimCommand(ffmpeg, rawPath, videoPath, trimStartSec, trimEndSec, ['-c', 'copy']) &&
+      validateTrimmedVideo(ffmpeg, videoPath)
+    ) {
+      fs.unlinkSync(rawPath);
+      const trimmedDuration = Math.round(trimEndSec - trimStartSec);
+      console.log(chalk.dim(`Trimmed video to ${trimmedDuration}s (removed dead time)`));
+      return trimStartSec;
+    }
 
-    // Remove raw file on success
-    fs.unlinkSync(rawPath);
-    const trimmedDuration = Math.round(trimEndSec - trimStartSec);
-    console.log(chalk.dim(`Trimmed video to ${trimmedDuration}s (removed dead time)`));
-    return trimStartSec;
+    removeFile(videoPath);
+    if (
+      tryTrimCommand(ffmpeg, rawPath, videoPath, trimStartSec, trimEndSec, [
+        '-c:v',
+        'libvpx-vp9',
+        '-crf',
+        '33',
+        '-b:v',
+        '0',
+        '-c:a',
+        'libopus',
+      ]) &&
+      validateTrimmedVideo(ffmpeg, videoPath)
+    ) {
+      fs.unlinkSync(rawPath);
+      const trimmedDuration = Math.round(trimEndSec - trimStartSec);
+      console.log(chalk.dim(`Trimmed video to ${trimmedDuration}s (re-encoded dead time)`));
+      return trimStartSec;
+    }
+
+    removeFile(videoPath);
+    if (fs.existsSync(rawPath)) {
+      fs.renameSync(rawPath, videoPath);
+    }
+    console.log(chalk.dim('Video trimming failed, keeping original'));
+    return 0;
   } catch {
     // Restore original if trimming failed
     if (fs.existsSync(rawPath)) {
@@ -444,5 +489,44 @@ function trimVideo(
     }
     console.log(chalk.dim('Video trimming failed, keeping original'));
     return 0;
+  }
+}
+
+function tryTrimCommand(
+  ffmpeg: string,
+  rawPath: string,
+  videoPath: string,
+  trimStartSec: number,
+  trimEndSec: number,
+  extraArgs: string[],
+): boolean {
+  try {
+    runCommand(
+      ffmpeg,
+      ['-i', rawPath, '-ss', trimStartSec.toFixed(2), '-to', trimEndSec.toFixed(2), ...extraArgs, videoPath],
+      { timeout: 60000 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateTrimmedVideo(ffmpeg: string, videoPath: string): boolean {
+  try {
+    runCommand(ffmpeg, ['-v', 'error', '-i', videoPath, '-f', 'null', '-'], { timeout: 60000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeFile(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // Ignore cleanup failures; trimVideo will restore the raw file if needed.
   }
 }
