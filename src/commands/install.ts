@@ -7,6 +7,18 @@ import chalk from 'chalk';
 import { readBundledSkill, getInlineSkillContent } from '../utils/skills.js';
 
 // ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+const EXTENSION_FILES = [
+  'extension.json',
+  'manifest.json',
+  'assets/proofshot.js',
+  'assets/proofshot.css',
+  'sidecar/sidecar.py',
+];
+
+// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -16,7 +28,8 @@ type ToolName =
   | 'codex'
   | 'gemini'
   | 'windsurf'
-  | 'opencode';
+  | 'opencode'
+  | 'hermes-webui';
 
 type SkillTarget =
   | { strategy: 'file'; relativePath: string }
@@ -116,6 +129,15 @@ function getToolDefinitions(): ToolDefinition[] {
       bundledSkill: 'opencode/SKILL.md',
       inlineAgent: 'codex',
     },
+    {
+      name: 'hermes-webui',
+      displayName: 'Hermes WebUI',
+      binaryName: '',
+      configDir: '',
+      skillTarget: { strategy: 'file', relativePath: '' },
+      bundledSkill: 'hermes-webui',
+      inlineAgent: 'generic',
+    },
   ];
 }
 
@@ -133,10 +155,17 @@ function isBinaryAvailable(binaryName: string): boolean {
   }
 }
 
+function detectHermesWebUI(): boolean {
+  const home = os.homedir();
+  return fs.existsSync(path.join(home, '.hermes', 'webui')) ||
+         fs.existsSync(path.join(home, '.hermes', 'webui-dev'));
+}
+
 function detectInstalledTools(): ToolDefinition[] {
-  return getToolDefinitions().filter(
-    (tool) => isBinaryAvailable(tool.binaryName) || fs.existsSync(tool.configDir),
-  );
+  return getToolDefinitions().filter((tool) => {
+    if (tool.name === 'hermes-webui') return detectHermesWebUI();
+    return isBinaryAvailable(tool.binaryName) || fs.existsSync(tool.configDir);
+  });
 }
 
 function filterTools(
@@ -249,7 +278,7 @@ function installAppend(
     };
   }
 
-  // File does not exist — create
+// File does not exist — create
   fs.writeFileSync(targetPath, markedContent + '\n');
   return {
     tool: tool.name,
@@ -259,7 +288,108 @@ function installAppend(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Hermes WebUI extension install
+// ---------------------------------------------------------------------------
+
+function getWebUIStateDir(): string | null {
+  const home = os.homedir();
+  const devDir = path.join(home, '.hermes', 'webui-dev');
+  const prodDir = path.join(home, '.hermes', 'webui');
+  if (fs.existsSync(devDir)) return devDir;
+  if (fs.existsSync(prodDir)) return prodDir;
+  return null;
+}
+
+function installHermesWebUI(skillDir: string, force: boolean): InstallResult {
+  const stateDir = getWebUIStateDir();
+  if (!stateDir) {
+    return {
+      tool: 'hermes-webui' as ToolName,
+      displayName: 'Hermes WebUI',
+      status: 'failed',
+      path: '',
+      message: 'Hermes WebUI state dir not found',
+    };
+  }
+
+  const extDir = path.join(stateDir, 'extensions', 'proofshot');
+  const manifestPath = path.join(stateDir, 'extension-install-manifest.json');
+
+  // Read the install manifest
+  let manifest: { version: number; installed: Record<string, any> } = {
+    version: 1,
+    installed: {},
+  };
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+    } catch {
+      // Corrupt manifest — will overwrite
+    }
+  }
+
+  // Check if already installed and unchanged
+  const existing = manifest.installed?.['proofshot'];
+  if (existing && !force) {
+    return {
+      tool: 'hermes-webui' as ToolName,
+      displayName: 'Hermes WebUI',
+      status: 'skipped',
+      path: extDir,
+      message: 'Already installed',
+    };
+  }
+
+  try {
+    // Copy extension files
+    for (const relPath of EXTENSION_FILES) {
+      const src = path.join(skillDir, relPath);
+      const dest = path.join(extDir, relPath);
+      if (fs.existsSync(src)) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, fs.readFileSync(src));
+      }
+    }
+
+    // Register in manifest
+    manifest.installed = manifest.installed || {};
+    manifest.installed['proofshot'] = {
+      version: '0.1.0',
+      files: [...EXTENSION_FILES],
+      installed_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+
+    return {
+      tool: 'hermes-webui' as ToolName,
+      displayName: 'Hermes WebUI',
+      status: existing ? 'updated' : 'installed',
+      path: extDir,
+      message: 'Extension installed. Restart WebUI to load.',
+    };
+  } catch (error: any) {
+    return {
+      tool: 'hermes-webui' as ToolName,
+      displayName: 'Hermes WebUI',
+      status: 'failed',
+      path: extDir,
+      message: error.message,
+    };
+  }
+}
+
 function installForTool(tool: ToolDefinition, force: boolean): InstallResult {
+  if (tool.name === 'hermes-webui') {
+    // Hermes WebUI uses a different install strategy — copy extension files
+    const home = os.homedir();
+    const skillDir = path.join(home, '.hermes', 'node', 'lib', 'node_modules', 'proofshot', 'skills', tool.bundledSkill);
+    // Also try the local project structure during dev
+    const localSkillDir = path.join(process.cwd(), 'skills', tool.bundledSkill);
+    const resolvedDir = fs.existsSync(localSkillDir) ? localSkillDir : skillDir;
+    return installHermesWebUI(resolvedDir, force);
+  }
+
   const content = getSkillContent(tool);
   const targetPath = path.join(tool.configDir, tool.skillTarget.relativePath);
   const targetDir = path.dirname(targetPath);
@@ -399,7 +529,7 @@ export async function installCommand(options: InstallOptions): Promise<void> {
       );
     } else {
       console.log(chalk.yellow('No AI coding tools detected on this machine.'));
-      console.log(chalk.dim('Looked for: claude, cursor, codex, gemini, windsurf, opencode'));
+      console.log(chalk.dim('Looked for: claude, cursor, codex, gemini, windsurf, opencode, hermes-webui'));
     }
     return;
   }
