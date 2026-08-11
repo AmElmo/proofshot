@@ -138,10 +138,20 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   }
 
   // Step 6: Count errors
+  // Uncaught page errors, as reported by agent-browser's `errors` command.
   const consoleErrorLines = consoleErrors
     .split('\n')
     .filter((l) => l.trim() && l.trim() !== 'No errors');
-  const consoleErrorCount = consoleErrorLines.length > 0 && consoleErrors.trim() !== '' ? consoleErrorLines.length : 0;
+  // Also count console.error output. Modern apps catch most failures and
+  // report them via console.error (fetch failures, error boundaries, caught
+  // exceptions), so counting only uncaught errors under-reports the very
+  // thing the summary labels "Console errors".
+  const loggedErrorLines = consoleEntries
+    .filter((e) => e.text.startsWith('[error]'))
+    .map((e) => e.text);
+  const allConsoleErrorLines = [...new Set([...consoleErrorLines, ...loggedErrorLines])];
+  const consoleErrorCount = allConsoleErrorLines.length;
+  const consoleErrorsReport = allConsoleErrorLines.join('\n');
 
   // Extract errors from server log using multi-language patterns
   const serverErrorLines = extractServerErrors(serverLog);
@@ -158,7 +168,7 @@ export async function stopCommand(options: StopOptions): Promise<void> {
     port: session.port,
     videoPath: session.videoPath,
     screenshots,
-    consoleErrors,
+    consoleErrors: consoleErrorsReport,
     consoleErrorCount,
     serverLog,
     serverErrorCount,
