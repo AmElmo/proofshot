@@ -146,10 +146,26 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   // report them via console.error (fetch failures, error boundaries, caught
   // exceptions), so counting only uncaught errors under-reports the very
   // thing the summary labels "Console errors".
-  const loggedErrorLines = consoleEntries
+  // Primary source: timestamped entries. Fallback: the raw console output,
+  // in case `console --json` was unavailable or returned an unexpected shape.
+  let loggedErrorLines = consoleEntries
     .filter((e) => e.text.startsWith('[error]'))
     .map((e) => e.text);
-  const allConsoleErrorLines = [...new Set([...consoleErrorLines, ...loggedErrorLines])];
+  if (loggedErrorLines.length === 0 && consoleOutput.trim()) {
+    loggedErrorLines = consoleOutput.split('\n').filter((l) => l.startsWith('[error]'));
+  }
+  // Dedupe on normalized text so "Error: X" (uncaught) and "[error] Error: X"
+  // (console entry for the same error) are not double-counted.
+  const normalize = (l: string) => l.replace(/^\[error\]\s*/, '').trim();
+  const seenErrors = new Set<string>();
+  const allConsoleErrorLines: string[] = [];
+  for (const line of [...consoleErrorLines, ...loggedErrorLines]) {
+    const key = normalize(line);
+    if (key && !seenErrors.has(key)) {
+      seenErrors.add(key);
+      allConsoleErrorLines.push(line);
+    }
+  }
   const consoleErrorCount = allConsoleErrorLines.length;
   const consoleErrorsReport = allConsoleErrorLines.join('\n');
 
@@ -251,11 +267,11 @@ export async function stopCommand(options: StopOptions): Promise<void> {
   if (consoleErrorCount > 0) {
     console.log('');
     console.log(chalk.red.bold('Console Errors:'));
-    for (const line of consoleErrorLines.slice(0, 10)) {
+    for (const line of allConsoleErrorLines.slice(0, 10)) {
       console.log(chalk.red(`  ${line}`));
     }
-    if (consoleErrorLines.length > 10) {
-      console.log(chalk.dim(`  ... and ${consoleErrorLines.length - 10} more (see SUMMARY.md)`));
+    if (allConsoleErrorLines.length > 10) {
+      console.log(chalk.dim(`  ... and ${allConsoleErrorLines.length - 10} more (see SUMMARY.md)`));
     }
   }
 
